@@ -19,8 +19,8 @@
           <div class="display-name" id="profileDisplay">User</div>
           <div class="username" id="profileUsername">@user</div>
         </div>
-        <button class="icon-btn" id="themeToggle" title="Toggle theme">◐</button>
-        <button class="icon-btn" id="settingsBtn" title="Settings">⚙</button>
+        <button class="icon-btn" id="themeToggle" title="Toggle theme">Theme</button>
+        <button class="icon-btn" id="settingsBtn" title="Settings">Settings</button>
       </div>
     </aside>
 
@@ -45,17 +45,16 @@
           <div class="composer-bar">
             <div class="composer-controls">
               <div class="switcher">
-                <button class="chip" id="modelChip">Model <span class="caret">▾</span></button>
+                <button class="chip" id="modelChip">Model <span class="caret">&#9662;</span></button>
                 <div class="dropdown up" id="modelDropdown"></div>
               </div>
               <div class="switcher">
-                <button class="chip" id="modeChip">💬 Normal <span class="caret">▾</span></button>
+                <button class="chip" id="modeChip">Normal <span class="caret">&#9662;</span></button>
                 <div class="dropdown up" id="modeDropdown">
-                  <div class="dd-item" data-mode="normal">💬 Normal</div>
-                  <div class="dd-item" data-mode="agent">🤖 Agent</div>
+                  <div class="dd-item" data-mode="normal">Normal</div>
+                  <div class="dd-item" data-mode="agent">Agent</div>
                 </div>
               </div>
-              <button class="chip ghost" id="workspaceBtn" title="Agent workspace">📁</button>
             </div>
             <button class="send-btn" id="sendBtn" title="Send">
               <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M3 20.5v-6l8-2-8-2v-6l18 8z"/></svg>
@@ -101,6 +100,8 @@
     let models = [], chats = [], selectedModel = null, mode = 'normal', activeChat = null, busy = false;
     let apiKeyOverride = localStorage.getItem('nebula_api_override') || '';
     let workspace = localStorage.getItem('nebula_workspace') || '';
+    // Tools the user has chosen to always allow this session (skip confirm).
+    const alwaysAllow = new Set();
 
     // Theme
     document.documentElement.setAttribute('data-theme', me.theme || 'dark');
@@ -130,14 +131,14 @@
       models.forEach(m => {
         const it = document.createElement('div');
         it.className = 'dd-item';
-        it.innerHTML = `<span>${m.name}</span><span class="tag">${m.error ? 'invalid' : m.type}${m.agentSupport ? ' · agent' : ''}</span>`;
+        it.innerHTML = `<span>${m.name}</span><span class="tag">${m.error ? 'invalid' : m.type}${m.agentSupport ? ' &middot; agent' : ''}</span>`;
         if (!m.error) it.onclick = () => { selectedModel = m; updateModelChip(); dd.classList.remove('open'); };
         dd.appendChild(it);
       });
       updateModelChip();
     }
     function updateModelChip() {
-      $('modelChip').innerHTML = `${selectedModel ? selectedModel.name : 'No models'} <span class="caret">▾</span>`;
+      $('modelChip').innerHTML = `${selectedModel ? selectedModel.name : 'No models'} <span class="caret">&#9662;</span>`;
     }
 
     // Dropdowns
@@ -151,14 +152,9 @@
     document.addEventListener('click', () => document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('open')));
     document.querySelectorAll('#modeDropdown .dd-item').forEach(it => {
       it.onclick = () => { mode = it.dataset.mode;
-        $('modeChip').innerHTML = `${mode === 'agent' ? '🤖 Agent' : '💬 Normal'} <span class="caret">▾</span>`;
+        $('modeChip').innerHTML = `${mode === 'agent' ? 'Agent' : 'Normal'} <span class="caret">&#9662;</span>`;
         $('modeDropdown').classList.remove('open'); };
     });
-    $('workspaceBtn').onclick = async (e) => { e.stopPropagation();
-      if (window.nebula?.openDirectory) { const d = await window.nebula.openDirectory();
-        if (d) { workspace = d; localStorage.setItem('nebula_workspace', d); debug('Workspace: ' + d); } }
-      else debug('Workspace only in desktop app', true);
-    };
 
     // Sidebar
     function escapeText(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
@@ -169,9 +165,8 @@
       chats.forEach(c => {
         const row = document.createElement('div');
         row.className = 'chat-item' + (activeChat && c.id === activeChat.id ? ' active' : '');
-        row.innerHTML = `<span class="chat-ic">💬</span><span class="title">${escapeText(c.title || 'New chat')}</span><button class="del">×</button>`;
+        row.innerHTML = `<span class="title">${escapeText(c.title || 'New chat')}</span><button class="del" title="Delete">&times;</button>`;
         row.querySelector('.title').onclick = () => openChat(c);
-        row.querySelector('.chat-ic').onclick = () => openChat(c);
         row.querySelector('.del').onclick = async (e) => { e.stopPropagation();
           await API.del('/api/chats/' + c.id);
           if (activeChat && activeChat.id === c.id) { activeChat = null; clearMessages(); }
@@ -195,7 +190,7 @@
       const box = $('messages');
       const wrap = document.createElement('div');
       wrap.className = 'msg ' + role;
-      wrap.innerHTML = `<div class="role-icon">${role === 'user' ? '👤' : '✨'}</div><div class="bubble"></div>`;
+      wrap.innerHTML = `<div class="role-icon">${role === 'user' ? 'You' : 'AI'}</div><div class="bubble"></div>`;
       const bubble = wrap.querySelector('.bubble');
       if (content) { bubble.innerHTML = renderMarkdown(content); attachCopyButtons(bubble); }
       else bubble.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
@@ -212,15 +207,82 @@
       refreshSidebar();
     }
 
-    // Send (reliable, non-streaming)
+    // ---- Tool UI cards ----
+    // Builds a collapsible card for a single tool call and returns helpers
+    // to update its status and stream its result.
+    function addToolCard(tool, args, beforeEl) {
+      const box = $('messages');
+      const card = document.createElement('div');
+      card.className = 'tool-card pending';
+      card.innerHTML = `
+        <button class="tool-head" type="button">
+          <span class="tool-status" aria-hidden="true"></span>
+          <span class="tool-name">${escapeText(tool)}</span>
+          <span class="tool-state">waiting</span>
+          <span class="tool-chevron" aria-hidden="true">&#9656;</span>
+        </button>
+        <div class="tool-body">
+          <div class="tool-section">
+            <div class="tool-label">Arguments</div>
+            <pre class="tool-args"></pre>
+          </div>
+          <div class="tool-section tool-result-wrap" hidden>
+            <div class="tool-label">Result</div>
+            <pre class="tool-result"></pre>
+          </div>
+          <div class="tool-confirm" hidden>
+            <span class="tool-confirm-text">Run this tool?</span>
+            <button class="btn-ghost tool-deny" type="button">Skip</button>
+            <button class="btn-tool-allow-always" type="button">Always allow</button>
+            <button class="btn-primary tool-allow" type="button">Run</button>
+          </div>
+        </div>`;
+      card.querySelector('.tool-args').textContent = JSON.stringify(args ?? {}, null, 2);
+      const head = card.querySelector('.tool-head');
+      head.onclick = () => card.classList.toggle('expanded');
+      // Confirmation cards start expanded so the user can review.
+      if (beforeEl) box.insertBefore(card, beforeEl); else box.appendChild(card);
+      box.scrollTop = box.scrollHeight;
+
+      const setState = (cls, label) => {
+        card.classList.remove('pending', 'running', 'done', 'error', 'denied', 'await');
+        card.classList.add(cls);
+        card.querySelector('.tool-state').textContent = label;
+      };
+      const showResult = (text) => {
+        const wrap = card.querySelector('.tool-result-wrap');
+        wrap.hidden = false;
+        card.querySelector('.tool-result').textContent = text;
+      };
+      return { card, setState, showResult,
+        expand: () => card.classList.add('expanded'),
+        confirmEl: card.querySelector('.tool-confirm') };
+    }
+
+    // Ask the user to confirm a tool call. Resolves 'allow' | 'always' | 'deny'.
+    function confirmTool(cardApi) {
+      return new Promise((resolve) => {
+        cardApi.setState('await', 'needs approval');
+        cardApi.expand();
+        const el = cardApi.confirmEl;
+        el.hidden = false;
+        const done = (val) => { el.hidden = true; resolve(val); };
+        el.querySelector('.tool-allow').onclick = () => done('allow');
+        el.querySelector('.btn-tool-allow-always').onclick = () => done('always');
+        el.querySelector('.tool-deny').onclick = () => done('deny');
+      });
+    }
+
+    // Tools that change the system are confirmed; read-only ones run freely.
+    const RISKY = new Set(['create_file', 'edit_file', 'run_cmd']);
+
+    // ---- Streaming send (tokens + live tool events + confirmation) ----
     async function send() {
       const input = $('input');
       const text = input.value.trim();
       if (!text || busy) return;
       if (!selectedModel) { debug('Add a model JSON to the /models folder first.', true); return; }
       busy = true; $('sendBtn').disabled = true;
-      // Create a chat WITHOUT opening it (opening clears the message list and
-      // would wipe the first bubble). Only create the backend record + select.
       if (!activeChat) {
         activeChat = await API.post('/api/chats', { model: selectedModel?.name || '', mode });
         clearMessages();
@@ -228,28 +290,53 @@
       input.value = ''; input.style.height = 'auto';
       addBubble('user', text);
       const bubble = addBubble('assistant', '');
+      const bubbleWrap = bubble.parentElement;
+      let acc = '';
+      // Track open tool cards by call key so results attach to the right card.
+      const openCards = {};
+
       try {
-        const res = await API.post('/api/chat/send', {
+        await streamChat({
           chatId: activeChat.id, content: text, modelName: selectedModel.name,
-          mode, apiKey: apiKeyOverride, workspace
+          mode, apiKey: apiKeyOverride, workspace,
+          onToken: (tok) => {
+            acc += tok;
+            bubble.innerHTML = renderMarkdown(acc);
+            attachCopyButtons(bubble);
+            $('messages').scrollTop = $('messages').scrollHeight;
+          },
+          onConfirm: async (tool, args) => {
+            if (!RISKY.has(tool) || alwaysAllow.has(tool)) return true;
+            const api = addToolCard(tool, args, bubbleWrap);
+            openCards[tool + ':' + JSON.stringify(args)] = api;
+            const choice = await confirmTool(api);
+            if (choice === 'always') alwaysAllow.add(tool);
+            if (choice === 'deny') { api.setState('denied', 'skipped'); return false; }
+            api.setState('running', 'running');
+            return true;
+          },
+          onToolCall: (tool, args) => {
+            const key = tool + ':' + JSON.stringify(args);
+            if (!openCards[key]) {
+              const api = addToolCard(tool, args, bubbleWrap);
+              openCards[key] = api;
+            }
+            openCards[key].setState('running', 'running');
+          },
+          onToolResult: (tool, args, result) => {
+            const key = tool + ':' + JSON.stringify(args);
+            const api = openCards[key] || addToolCard(tool, args, bubbleWrap);
+            const isErr = /^ERROR/i.test(String(result));
+            api.setState(isErr ? 'error' : 'done', isErr ? 'failed' : 'done');
+            api.showResult(String(result));
+          },
+          onFinal: (finalText) => {
+            if (finalText && !acc) { acc = finalText; bubble.innerHTML = renderMarkdown(acc); attachCopyButtons(bubble); }
+          }
         });
-        // Show agent tool activity (if any) just above the final answer.
-        if (Array.isArray(res.tools) && res.tools.length) {
-          const box = $('messages');
-          res.tools.forEach(ev => {
-            const div = document.createElement('div');
-            div.className = 'tool-event';
-            if (ev.type === 'tool_call')
-              div.innerHTML = `<span class="tag">→ ${ev.tool}</span> ${escapeText(JSON.stringify(ev.args).slice(0, 140))}`;
-            else if (ev.type === 'tool_result')
-              div.innerHTML = `<span class="tag">✓ ${ev.tool}</span> ${escapeText(String(ev.result).slice(0, 160))}`;
-            box.insertBefore(div, bubble.parentElement);
-          });
-        }
-        bubble.innerHTML = renderMarkdown(res.content || '(no content returned)');
-        attachCopyButtons(bubble);
+        if (!acc) bubble.innerHTML = renderMarkdown('(no content returned)');
       } catch (e) {
-        bubble.innerHTML = `<span style="color:var(--danger)">⚠ ${e.message}</span>`;
+        bubble.innerHTML = `<span class="bubble-error">${escapeText(e.message)}</span>`;
         debug(e.message, true);
       } finally {
         busy = false; $('sendBtn').disabled = false;
@@ -257,6 +344,66 @@
         refreshSidebar();
       }
     }
+
+    // SSE reader for /api/chat/stream. Parses event/data frames and dispatches
+    // callbacks. Sends a confirm decision back via /api/chat/confirm when the
+    // backend pauses on a tool_request event.
+    async function streamChat(opts) {
+      const res = await fetch(API.base() + '/api/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + API.token() },
+        body: JSON.stringify({
+          chatId: opts.chatId, content: opts.content, modelName: opts.modelName,
+          mode: opts.mode, apiKey: opts.apiKey, workspace: opts.workspace
+        })
+      });
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let runId = null;
+      const dispatch = async (event, data) => {
+        if (event === 'run') { runId = data.runId; return; }
+        if (event === 'token') return opts.onToken(data.token || '');
+        if (event === 'tool_request') {
+          const ok = await opts.onConfirm(data.tool, data.args);
+          // Tell the backend whether to proceed.
+          await fetch(API.base() + '/api/chat/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + API.token() },
+            body: JSON.stringify({ runId: runId || data.runId, callId: data.callId, approved: ok })
+          }).catch(() => {});
+          return;
+        }
+        if (event === 'tool_call') return opts.onToolCall(data.tool, data.args);
+        if (event === 'tool_result') return opts.onToolResult(data.tool, data.args, data.result);
+        if (event === 'final') return opts.onFinal(data.text);
+        if (event === 'done') return opts.onFinal && data.content && !data.streamed ? opts.onFinal(data.content) : null;
+        if (event === 'error') throw new Error(data.error || 'Stream error');
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const frames = buf.split('\n\n');
+        buf = frames.pop();
+        for (const frame of frames) {
+          if (!frame.trim()) continue;
+          let event = 'message', dataLine = '';
+          frame.split('\n').forEach(line => {
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          });
+          let data = {};
+          try { data = JSON.parse(dataLine || '{}'); } catch (_) {}
+          await dispatch(event, data);
+        }
+      }
+    }
+
     $('sendBtn').onclick = send;
     const input = $('input');
     input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 220) + 'px'; });
