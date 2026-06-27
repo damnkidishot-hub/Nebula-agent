@@ -3,6 +3,7 @@
 const express = require('express');
 const cors = require('cors');
 const http = require('http');
+const crypto = require('crypto');
 
 const auth = require('./auth');
 const store = require('./store');
@@ -11,6 +12,10 @@ const openrouter = require('./openrouter');
 const local = require('./local-llm');
 const memory = require('./memory');
 const { runAgent } = require('./agent/runner');
+
+// In-flight agent runs waiting on a user confirmation decision.
+// runId -> { pending: Map(callId -> resolve) }
+const RUNS = new Map();
 
 function startServer() {
   const app = express();
@@ -51,8 +56,7 @@ function startServer() {
   app.get('/api/folders', (req, res) => res.json(store.listFolders(req.user.id)));
   app.post('/api/folders', (req, res) => res.json(store.createFolder(req.user.id, req.body.name || 'New folder')));
   app.delete('/api/folders/:id', (req, res) => { store.deleteFolder(req.user.id, +req.params.id); res.json({ ok: true }); });
-
-  // ---- Chats ----
+// ---- Chats ----
   app.get('/api/chats', (req, res) => res.json(store.listChats(req.user.id)));
   app.post('/api/chats', (req, res) => res.json(store.createChat(req.user.id, req.body)));
   app.patch('/api/chats/:id', (req, res) => res.json(store.updateChat(req.user.id, +req.params.id, req.body)));
@@ -63,9 +67,31 @@ function startServer() {
     res.json(store.listMessages(chat.id));
   });
 
+  // ---- Tool confirmation ----
+  // The renderer posts the user's allow/deny decision for a paused tool call.
+  // Body: { runId, callId, approved }
+  app.post('/api/chat/confirm', (req, res) => {
+    const { runId, callId, approved } = req.body || {};
+    const run = RUNS.get(runId);
+    if (!run) return res.status(404).json({ error: 'Run not found or already finished' });
+    const resolve = run.pending.get(callId);
+    if (!resolve) return res.status(404).json({ error: 'No pending call' });
+    run.pending.delete(callId);
+    resolve(!!approved);
+    res.json({ ok: true });
+  });
+
+  const resolveKey = (model, apiKey) => {
+    const key = apiKey || model.api;
+    if (!key || key === 'none' || /your-.*key/i.test(key)) {
+      const provider = model.type === 'groq' ? 'Groq' : 'OpenRouter';
+      throw new Error(`No valid API key for this ${provider} model. Open Settings (or the model JSON) and add a valid key.`);
+    }
+    return key;
+  };
+
   // ---- Non-streaming chat (reliable fallback) ----
   // Body: { chatId, content, modelName, mode, apiKey?, workspace? }
-  // Returns { content } or { error }. Used by the renderer for maximum reliability.
   app.post('/api/chat/send', async (req, res) => {
     const { chatId, content, modelName, mode, apiKey, workspace } = req.body;
     const chat = store.getChat(req.user.id, +chatId);
@@ -76,29 +102,19 @@ function startServer() {
     store.addMessage(chat.id, 'user', content);
     if (chat.title === 'New chat') store.updateChat(req.user.id, chat.id, { title: content.slice(0, 40) });
 
-    const resolveKey = () => {
-      const key = apiKey || model.api;
-      if (!key || key === 'none' || /your-.*key/i.test(key)) {
-        const provider = model.type === 'groq' ? 'Groq' : 'OpenRouter';
-        throw new Error(`No valid API key for this ${provider} model. Open Settings (or the model JSON) and add a valid key.`);
-      }
-      return key;
-    };
-
     // Plain completion (normal mode + local).
     const complete = async (messages) => {
       if (model.type === 'local') return local.streamChat({ ggufFile: model.model, messages, onToken: () => {} });
-      return openrouter.streamChat({ apiKey: resolveKey(), baseUrl: model.apiBaseUrl, model: model.model, messages, onToken: () => {} });
+      return openrouter.streamChat({ apiKey: resolveKey(model, apiKey), baseUrl: model.apiBaseUrl, model: model.model, messages, onToken: () => {} });
     };
 
     // Tool-aware completion for the agent loop (native function calling for OpenRouter).
     const callModel = async ({ messages, tools }) => {
       if (model.type === 'local') {
-        // Local models: no native tools; return text for the fallback parser.
         const text = await local.streamChat({ ggufFile: model.model, messages, onToken: () => {} });
         return { content: text, toolCalls: [] };
       }
-      return openrouter.chat({ apiKey: resolveKey(), baseUrl: model.apiBaseUrl, model: model.model, messages, tools });
+      return openrouter.chat({ apiKey: resolveKey(model, apiKey), baseUrl: model.apiBaseUrl, model: model.model, messages, tools });
     };
 
     try {
@@ -121,9 +137,9 @@ function startServer() {
       res.status(500).json({ error: e.message });
     }
   });
-
-  // ---- Streaming chat (SSE) ----
+// ---- Streaming chat (SSE) ----
   // Body: { chatId, content, modelName, mode, apiKey?, workspace? }
+  // Streams: run, token, tool_request, tool_call, tool_result, final, done, error.
   app.post('/api/chat/stream', async (req, res) => {
     const { chatId, content, modelName, mode, apiKey, workspace } = req.body;
     const chat = store.getChat(req.user.id, +chatId);
@@ -139,19 +155,25 @@ function startServer() {
     });
     const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
+    // Register this run so /api/chat/confirm can resolve pending decisions.
+    const runId = crypto.randomBytes(8).toString('hex');
+    const run = { pending: new Map() };
+    RUNS.set(runId, run);
+    send('run', { runId });
+
     // Persist user message + auto-title on first message.
     store.addMessage(chat.id, 'user', content);
     if (chat.title === 'New chat') {
       store.updateChat(req.user.id, chat.id, { title: content.slice(0, 40) });
     }
 
-    // Provider-agnostic completion used by both modes.
+    // Provider-agnostic streaming completion used by normal mode.
     const completeStream = async (messages, onToken) => {
       if (model.type === 'local') {
         return local.streamChat({ ggufFile: model.model, messages, onToken });
       }
       return openrouter.streamChat({
-        apiKey: apiKey || model.api,
+        apiKey: resolveKey(model, apiKey),
         baseUrl: model.apiBaseUrl,
         model: model.model,
         messages,
@@ -159,16 +181,31 @@ function startServer() {
       });
     };
 
+    // Tool-aware (non-streamed) completion for the agent loop.
+    const callModel = async ({ messages, tools }) => {
+      if (model.type === 'local') {
+        const text = await local.streamChat({ ggufFile: model.model, messages, onToken: () => {} });
+        return { content: text, toolCalls: [] };
+      }
+      return openrouter.chat({ apiKey: resolveKey(model, apiKey), baseUrl: model.apiBaseUrl, model: model.model, messages, tools });
+    };
+
+    // Ask the renderer to approve a tool call, then wait for its decision.
+    const confirm = (call) => new Promise((resolve) => {
+      const callId = call.id || crypto.randomBytes(6).toString('hex');
+      run.pending.set(callId, resolve);
+      send('tool_request', { runId, callId, tool: call.name, args: call.args });
+    });
+
     try {
       let fullReply = '';
-
+      let streamed = false;
       if (mode === 'agent' && model.agentSupport) {
-        // Non-streamed completion wrapper for the agent loop.
-        const complete = (messages) => completeStream(messages, () => {});
         fullReply = await runAgent({
-          complete,
+          callModel,
           userPrompt: content,
           workspace: workspace || process.cwd(),
+          confirm,
           onEvent: (ev) => send(ev.type, ev)
         });
       } else {
@@ -176,15 +213,16 @@ function startServer() {
           req.user.id, chat.id, content,
           'You are Nebula, a helpful AI coding assistant. Use markdown and fenced code blocks.'
         );
-        fullReply = await completeStream(messages, (tok) => send('token', { token: tok }));
+        fullReply = await completeStream(messages, (tok) => { streamed = true; send('token', { token: tok }); });
       }
 
       store.addMessage(chat.id, 'assistant', fullReply);
       memory.remember(req.user.id, chat.id, content, fullReply);
-      send('done', { content: fullReply });
+      send('done', { content: fullReply, streamed });
     } catch (e) {
       send('error', { error: e.message });
     } finally {
+      RUNS.delete(runId);
       res.end();
     }
   });
