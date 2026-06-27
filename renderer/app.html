@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nebula AI Code</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <button class="btn-new" id="newChatBtn"><span class="plus">+</span> New chat</button>
+      </div>
+      <div class="chat-list" id="chatList"></div>
+      <div class="profile">
+        <img class="avatar" id="profileAvatar" alt="" />
+        <div class="profile-meta">
+          <div class="display-name" id="profileDisplay">User</div>
+          <div class="username" id="profileUsername">@user</div>
+        </div>
+        <button class="icon-btn" id="themeToggle" title="Toggle theme">◐</button>
+        <button class="icon-btn" id="settingsBtn" title="Settings">⚙</button>
+      </div>
+    </aside>
+
+    <main class="chat-area">
+      <div class="debug-banner" id="debugBanner"></div>
+      <div class="messages" id="messages">
+        <div class="empty-state" id="emptyState">
+          <div class="logo-orb big"></div>
+          <h2 class="greeting">Hello, how can I help you build today?</h2>
+          <div class="suggestions">
+            <button class="suggestion">Explain a piece of code</button>
+            <button class="suggestion">Write a Python script</button>
+            <button class="suggestion">Debug an error</button>
+            <button class="suggestion">Design a REST API</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer">
+        <div class="composer-inner">
+          <textarea id="input" rows="1" placeholder="Message Nebula..."></textarea>
+          <div class="composer-bar">
+            <div class="composer-controls">
+              <div class="switcher">
+                <button class="chip" id="modelChip">Model <span class="caret">▾</span></button>
+                <div class="dropdown up" id="modelDropdown"></div>
+              </div>
+              <div class="switcher">
+                <button class="chip" id="modeChip">💬 Normal <span class="caret">▾</span></button>
+                <div class="dropdown up" id="modeDropdown">
+                  <div class="dd-item" data-mode="normal">💬 Normal</div>
+                  <div class="dd-item" data-mode="agent">🤖 Agent</div>
+                </div>
+              </div>
+              <button class="chip ghost" id="workspaceBtn" title="Agent workspace">📁</button>
+            </div>
+            <button class="send-btn" id="sendBtn" title="Send">
+              <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M3 20.5v-6l8-2-8-2v-6l18 8z"/></svg>
+            </button>
+          </div>
+        </div>
+        <div class="disclaimer">Nebula can make mistakes. Verify important info.</div>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal" id="settingsModal">
+    <div class="modal-card">
+      <h3>Settings</h3>
+      <div class="field"><label>Display name</label><input id="setDisplay" /></div>
+      <div class="field"><label>Avatar URL</label><input id="setAvatar" /></div>
+      <div class="field"><label>OpenRouter API key</label><input id="setApiKey" placeholder="sk-or-..." /></div>
+      <div class="modal-actions">
+        <button class="btn-ghost" id="settingsClose">Cancel</button>
+        <button class="btn-primary" id="settingsSave">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/api.js"></script>
+  <script src="js/markdown.js"></script>
+  <script>
+  // ---- Self-contained app logic (sidebar + chat + glue) ----
+  (async function () {
+    await API.init();
+    const $ = (id) => document.getElementById(id);
+    const banner = $('debugBanner');
+    function debug(msg, isError) {
+      banner.textContent = msg;
+      banner.className = 'debug-banner show' + (isError ? ' error' : '');
+      if (!isError) setTimeout(() => banner.classList.remove('show'), 3000);
+    }
+
+    let me;
+    try { me = await API.get('/api/me'); }
+    catch (_) { API.clearToken(); location.href = 'login.html'; return; }
+
+    let models = [], chats = [], selectedModel = null, mode = 'normal', activeChat = null, busy = false;
+    let apiKeyOverride = localStorage.getItem('nebula_api_override') || '';
+    let workspace = localStorage.getItem('nebula_workspace') || '';
+
+    // Theme
+    document.documentElement.setAttribute('data-theme', me.theme || 'dark');
+    $('themeToggle').onclick = async () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { await API.patch('/api/me', { theme: next }); } catch (_) {}
+    };
+
+    // Profile
+    function paintProfile(u) {
+      $('profileDisplay').textContent = u.displayName || u.username;
+      $('profileUsername').textContent = '@' + u.username;
+      const img = $('profileAvatar');
+      const fallback = `https://api.dicebear.com/7.x/identicon/svg?seed=${encodeURIComponent(u.username)}`;
+      img.src = u.avatar || fallback;
+      img.onerror = () => { img.src = fallback; };
+    }
+    paintProfile(me);
+
+    // Models
+    async function loadModels() {
+      try { models = await API.get('/api/models'); } catch (e) { models = []; debug('Models load failed: ' + e.message, true); }
+      selectedModel = models.find(m => !m.error) || null;
+      const dd = $('modelDropdown'); dd.innerHTML = '';
+      if (!models.length) dd.innerHTML = '<div class="dd-item">No models in /models folder</div>';
+      models.forEach(m => {
+        const it = document.createElement('div');
+        it.className = 'dd-item';
+        it.innerHTML = `<span>${m.name}</span><span class="tag">${m.error ? 'invalid' : m.type}${m.agentSupport ? ' · agent' : ''}</span>`;
+        if (!m.error) it.onclick = () => { selectedModel = m; updateModelChip(); dd.classList.remove('open'); };
+        dd.appendChild(it);
+      });
+      updateModelChip();
+    }
+    function updateModelChip() {
+      $('modelChip').innerHTML = `${selectedModel ? selectedModel.name : 'No models'} <span class="caret">▾</span>`;
+    }
+
+    // Dropdowns
+    function bindDD(chip, dd) {
+      $(chip).onclick = (e) => { e.stopPropagation();
+        document.querySelectorAll('.dropdown').forEach(d => d.id !== dd && d.classList.remove('open'));
+        $(dd).classList.toggle('open'); };
+    }
+    bindDD('modelChip', 'modelDropdown');
+    bindDD('modeChip', 'modeDropdown');
+    document.addEventListener('click', () => document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('open')));
+    document.querySelectorAll('#modeDropdown .dd-item').forEach(it => {
+      it.onclick = () => { mode = it.dataset.mode;
+        $('modeChip').innerHTML = `${mode === 'agent' ? '🤖 Agent' : '💬 Normal'} <span class="caret">▾</span>`;
+        $('modeDropdown').classList.remove('open'); };
+    });
+    $('workspaceBtn').onclick = async (e) => { e.stopPropagation();
+      if (window.nebula?.openDirectory) { const d = await window.nebula.openDirectory();
+        if (d) { workspace = d; localStorage.setItem('nebula_workspace', d); debug('Workspace: ' + d); } }
+      else debug('Workspace only in desktop app', true);
+    };
+
+    // Sidebar
+    function escapeText(s){ const d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+    async function refreshSidebar() {
+      try { chats = await API.get('/api/chats'); } catch (_) { chats = []; }
+      const list = $('chatList'); list.innerHTML = '';
+      if (!chats.length) { list.innerHTML = '<div class="empty-list">No chats yet</div>'; return; }
+      chats.forEach(c => {
+        const row = document.createElement('div');
+        row.className = 'chat-item' + (activeChat && c.id === activeChat.id ? ' active' : '');
+        row.innerHTML = `<span class="chat-ic">💬</span><span class="title">${escapeText(c.title || 'New chat')}</span><button class="del">×</button>`;
+        row.querySelector('.title').onclick = () => openChat(c);
+        row.querySelector('.chat-ic').onclick = () => openChat(c);
+        row.querySelector('.del').onclick = async (e) => { e.stopPropagation();
+          await API.del('/api/chats/' + c.id);
+          if (activeChat && activeChat.id === c.id) { activeChat = null; clearMessages(); }
+          refreshSidebar(); };
+        list.appendChild(row);
+      });
+    }
+    async function newChat() {
+      const chat = await API.post('/api/chats', { model: selectedModel?.name || '', mode });
+      await refreshSidebar();
+      openChat(chat);
+      return chat;
+    }
+    $('newChatBtn').onclick = newChat;
+
+    // Messages
+    function clearMessages() { $('messages').innerHTML = ''; }
+    function hideEmpty() { const e = $('emptyState'); if (e) e.style.display = 'none'; }
+    function addBubble(role, content) {
+      hideEmpty();
+      const box = $('messages');
+      const wrap = document.createElement('div');
+      wrap.className = 'msg ' + role;
+      wrap.innerHTML = `<div class="role-icon">${role === 'user' ? '👤' : '✨'}</div><div class="bubble"></div>`;
+      const bubble = wrap.querySelector('.bubble');
+      if (content) { bubble.innerHTML = renderMarkdown(content); attachCopyButtons(bubble); }
+      else bubble.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
+      return bubble;
+    }
+    async function openChat(chat) {
+      activeChat = chat;
+      clearMessages();
+      const msgs = await API.get(`/api/chats/${chat.id}/messages`);
+      if (!msgs.length) { $('messages').innerHTML = ''; }
+      msgs.forEach(m => addBubble(m.role, m.content));
+      refreshSidebar();
+    }
+
+    // Send (reliable, non-streaming)
+    async function send() {
+      const input = $('input');
+      const text = input.value.trim();
+      if (!text || busy) return;
+      if (!selectedModel) { debug('Add a model JSON to the /models folder first.', true); return; }
+      busy = true; $('sendBtn').disabled = true;
+      // Create a chat WITHOUT opening it (opening clears the message list and
+      // would wipe the first bubble). Only create the backend record + select.
+      if (!activeChat) {
+        activeChat = await API.post('/api/chats', { model: selectedModel?.name || '', mode });
+        clearMessages();
+      }
+      input.value = ''; input.style.height = 'auto';
+      addBubble('user', text);
+      const bubble = addBubble('assistant', '');
+      try {
+        const res = await API.post('/api/chat/send', {
+          chatId: activeChat.id, content: text, modelName: selectedModel.name,
+          mode, apiKey: apiKeyOverride, workspace
+        });
+        // Show agent tool activity (if any) just above the final answer.
+        if (Array.isArray(res.tools) && res.tools.length) {
+          const box = $('messages');
+          res.tools.forEach(ev => {
+            const div = document.createElement('div');
+            div.className = 'tool-event';
+            if (ev.type === 'tool_call')
+              div.innerHTML = `<span class="tag">→ ${ev.tool}</span> ${escapeText(JSON.stringify(ev.args).slice(0, 140))}`;
+            else if (ev.type === 'tool_result')
+              div.innerHTML = `<span class="tag">✓ ${ev.tool}</span> ${escapeText(String(ev.result).slice(0, 160))}`;
+            box.insertBefore(div, bubble.parentElement);
+          });
+        }
+        bubble.innerHTML = renderMarkdown(res.content || '(no content returned)');
+        attachCopyButtons(bubble);
+      } catch (e) {
+        bubble.innerHTML = `<span style="color:var(--danger)">⚠ ${e.message}</span>`;
+        debug(e.message, true);
+      } finally {
+        busy = false; $('sendBtn').disabled = false;
+        $('messages').scrollTop = $('messages').scrollHeight;
+        refreshSidebar();
+      }
+    }
+    $('sendBtn').onclick = send;
+    const input = $('input');
+    input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 220) + 'px'; });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+    document.querySelectorAll('.suggestion').forEach(s => s.onclick = () => { input.value = s.textContent; input.focus(); });
+
+    // Settings
+    const modal = $('settingsModal');
+    $('settingsBtn').onclick = () => {
+      $('setDisplay').value = me.displayName || '';
+      $('setAvatar').value = me.avatar || '';
+      $('setApiKey').value = apiKeyOverride;
+      modal.classList.add('open');
+    };
+    $('settingsClose').onclick = () => modal.classList.remove('open');
+    $('settingsSave').onclick = async () => {
+      apiKeyOverride = $('setApiKey').value.trim();
+      localStorage.setItem('nebula_api_override', apiKeyOverride);
+      try { me = await API.patch('/api/me', { displayName: $('setDisplay').value, avatar: $('setAvatar').value }); paintProfile(me); } catch (_) {}
+      modal.classList.remove('open');
+      debug('Settings saved');
+    };
+
+    await refreshSidebar();
+    await loadModels();
+  })();
+  </script>
+</body>
+</html>

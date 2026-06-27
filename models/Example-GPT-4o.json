@@ -1,0 +1,7 @@
+{
+  "Model type": "openrouter",
+  "Api": "sk-or-your-openrouter-key-here",
+  "Agent-support": "yes",
+  "Api-base-url": "https://openrouter.ai/api/v1",
+  "Model": "openai/gpt-4o"
+}

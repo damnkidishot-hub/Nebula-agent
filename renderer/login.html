@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nebula AI Code</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body class="auth-body">
+  <div class="aurora"></div>
+  <div class="auth-card">
+    <div class="logo">
+      <div class="logo-orb"></div>
+      <h1>Nebula</h1>
+    </div>
+    <p class="subtitle">Your local + cloud AI coding companion</p>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="login">Sign in</button>
+      <button class="tab" data-tab="register">Create account</button>
+    </div>
+
+    <form id="authForm" class="auth-form">
+      <div class="field reg-only" style="display:none">
+        <label>Display name</label>
+        <input type="text" id="displayName" placeholder="Ada Lovelace" />
+      </div>
+      <div class="field">
+        <label>Username</label>
+        <input type="text" id="username" placeholder="ada" required />
+      </div>
+      <div class="field">
+        <label>Password</label>
+        <input type="password" id="password" placeholder="••••••••" required />
+      </div>
+      <button type="submit" class="btn-primary" id="submitBtn">Sign in</button>
+      <div class="error" id="authError"></div>
+    </form>
+  </div>
+  <script src="js/api.js"></script>
+  <script src="js/auth.js"></script>
+</body>
+</html>

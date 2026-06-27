@@ -1,0 +1,6 @@
+node_modules/
+data/
+*.log
+.DS_Store
+# Keep the models folder but ignore large weights committed by accident
+models/*.gguf

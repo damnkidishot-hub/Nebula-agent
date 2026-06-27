@@ -1,0 +1,7 @@
+{
+  "Model type": "local",
+  "Api": "none",
+  "Agent-support": "yes",
+  "Api-base-url": "none",
+  "Model": "llama-3.2-3b-instruct-q4_k_m.gguf"
+}

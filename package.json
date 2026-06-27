@@ -1,0 +1,26 @@
+{
+  "name": "nebula-ai-code",
+  "version": "1.0.0",
+  "description": "Nebula AI Code - Electron + Node.js AI chatbot with OpenRouter and local GGUF support, agent tools, memory, and folders.",
+  "main": "main.js",
+  "author": "",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "cors": "^2.8.5",
+    "bcryptjs": "^2.4.3",
+    "jsonwebtoken": "^9.0.2",
+    "node-fetch": "^2.7.0",
+    "cheerio": "^1.0.0"
+  },
+  "optionalDependencies": {
+    "node-llama-cpp": "^3.1.1"
+  },
+  "devDependencies": {
+    "electron": "^31.0.0"
+  }
+}

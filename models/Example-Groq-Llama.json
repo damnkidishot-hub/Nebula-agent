@@ -1,0 +1,7 @@
+{
+  "Model type": "groq",
+  "Api": "gsk_your-groq-key-here",
+  "Agent-support": "yes",
+  "Api-base-url": "https://api.groq.com/openai/v1",
+  "Model": "llama-3.3-70b-versatile"
+}
