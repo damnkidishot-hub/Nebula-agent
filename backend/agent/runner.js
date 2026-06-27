@@ -4,6 +4,10 @@
 // When the model returns structured toolCalls, we execute them and feed back proper
 // tool-role messages (OpenAI protocol). If a model ignores native tools and emits
 // text instead, we fall back to parsing <tool_call>/JSON from the text.
+//
+// Before each tool runs, the loop awaits an optional `confirm(call)` gate so the
+// UI can prompt the user. If confirm resolves falsy, the tool is skipped and a
+// "skipped by user" result is fed back to the model.
 const { runTool, toolSpec, toolSchemas } = require('./tools');
 
 const SYSTEM = `You are Nebula, an autonomous coding agent. Use the provided tools to complete the user's task.
@@ -14,7 +18,6 @@ write a short summary of what you did.
 If for some reason you cannot call tools natively, you may instead output a single JSON object:
 {"tool":"<name>","args":{...}} and {"tool":"final","args":{"answer":"..."}} when done.
 ${toolSpec}`;
-
 // ----- Text fallback parsing (for models that ignore native tools) -----
 function safeParse(s) { try { return JSON.parse(s); } catch (_) { return null; } }
 function extractJsonObjects(text) {
@@ -40,7 +43,14 @@ function parseTextToolCalls(text) {
   return calls;
 }
 
-async function runAgent({ callModel, userPrompt, workspace, onEvent, maxSteps = 12 }) {
+// confirm: optional async (call) => boolean. Returns true when the tool may run.
+async function gate(confirm, call) {
+  if (typeof confirm !== 'function') return true;
+  try { return !!(await confirm(call)); } catch (_) { return true; }
+}
+
+async function runAgent({ callModel, userPrompt, workspace, onEvent, confirm, maxSteps = 12 }) {
+  const emit = (ev) => Promise.resolve(onEvent(ev));
   const messages = [
     { role: 'system', content: SYSTEM + `\nWorkspace: ${workspace}` },
     { role: 'user', content: userPrompt }
@@ -48,17 +58,22 @@ async function runAgent({ callModel, userPrompt, workspace, onEvent, maxSteps = 
 
   for (let step = 0; step < maxSteps; step++) {
     const { content, toolCalls, rawMessage } = await callModel({ messages, tools: toolSchemas });
-
-    // --- Native tool calls path ---
+// --- Native tool calls path ---
     if (toolCalls && toolCalls.length) {
       // Push the assistant message exactly as returned (preserves tool_call ids).
       messages.push(rawMessage || { role: 'assistant', content: content || '', tool_calls: toolCalls.map(toRaw) });
       for (const call of toolCalls) {
-        onEvent({ type: 'tool_call', tool: call.name, args: call.args });
+        const approved = await gate(confirm, call);
+        if (!approved) {
+          await emit({ type: 'tool_result', tool: call.name, args: call.args, result: 'Skipped by user.' });
+          messages.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: 'Skipped by user.' });
+          continue;
+        }
+        await emit({ type: 'tool_call', tool: call.name, args: call.args });
         let result;
         try { result = await runTool(workspace, call.name, call.args); }
         catch (e) { result = 'ERROR: ' + e.message; }
-        onEvent({ type: 'tool_result', tool: call.name, result: String(result).slice(0, 2000) });
+        await emit({ type: 'tool_result', tool: call.name, args: call.args, result: String(result).slice(0, 2000) });
         messages.push({ role: 'tool', tool_call_id: call.id, name: call.name, content: String(result).slice(0, 6000) });
       }
       continue;
@@ -70,11 +85,17 @@ async function runAgent({ callModel, userPrompt, workspace, onEvent, maxSteps = 
     if (textCalls.length && !finalText) {
       const results = [];
       for (const call of textCalls) {
-        onEvent({ type: 'tool_call', tool: call.name, args: call.args });
+        const approved = await gate(confirm, call);
+        if (!approved) {
+          await emit({ type: 'tool_result', tool: call.name, args: call.args, result: 'Skipped by user.' });
+          results.push(`Tool ${call.name} -> Skipped by user.`);
+          continue;
+        }
+        await emit({ type: 'tool_call', tool: call.name, args: call.args });
         let result;
         try { result = await runTool(workspace, call.name, call.args); }
         catch (e) { result = 'ERROR: ' + e.message; }
-        onEvent({ type: 'tool_result', tool: call.name, result: String(result).slice(0, 2000) });
+        await emit({ type: 'tool_result', tool: call.name, args: call.args, result: String(result).slice(0, 2000) });
         results.push(`Tool ${call.name} -> ${String(result).slice(0, 3000)}`);
       }
       messages.push({ role: 'assistant', content: content });
@@ -84,15 +105,14 @@ async function runAgent({ callModel, userPrompt, workspace, onEvent, maxSteps = 
 
     // No tool calls (or explicit final) -> done.
     const answer = finalText?.args?.answer || content || 'Done.';
-    onEvent({ type: 'final', text: answer });
+    await emit({ type: 'final', text: answer });
     return answer;
   }
 
   const msg = 'Reached max steps without finishing.';
-  onEvent({ type: 'final', text: msg });
+  await emit({ type: 'final', text: msg });
   return msg;
 }
-
 function toRaw(call) {
   return { id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.args || {}) } };
 }
